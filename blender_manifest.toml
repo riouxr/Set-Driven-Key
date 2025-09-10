@@ -1,0 +1,12 @@
+schema_version = "1.0.0"
+id = "overscan"
+version = "1.0.0"
+name = "Set Driven Key"
+tagline = "Maya like Set Driven Key"
+maintainer = "Blender Bob/Robert Rioux"
+type = "add-on"
+website = "https://github.com/riouxr/Set-Driven-Key"
+tags = ["Camera"]
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+copyright = ["2025 Robert Rioux"]
