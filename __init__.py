@@ -2,10 +2,10 @@
 bl_info = {
     "name": "Set Driven Key (Maya-style)",
     "author": "ChatGPTBlender Bob",
-    "version": (1, 13),
+    "version": (1, 14),
     "blender": (4, 0, 0),
     "location": "3D View > N Panel > Animation Tab",
-    "description": "Maya-like Set Driven Key system with per-driven locks, prev/next key nav, and 9 labeled highlight buttons",
+    "description": "Maya-like Set Driven Key system with per-driven locks, prev/next key nav, delete-current-key, and 9 labeled highlight buttons",
     "category": "Animation",
 }
 
@@ -61,7 +61,7 @@ def get_sorted_driver_values_from_stored_keys(props, obj_name):
         for dv in k.driven_values:
             if dv.name.startswith(obj_name + "|"):
                 vals.add(float(k.driver_value))
-                break  # one hit per snapshot is enough
+                break
     return sorted(vals)
 
 def get_sorted_driver_values_from_fcurves(obj):
@@ -88,7 +88,6 @@ def get_current_driver_value(driver_obj, driver_prop):
     if driver_prop.startswith('["'):
         key = driver_prop[2:].split('"]')[0]
         return float(driver_obj.get(key, 0.0))
-    # fallback
     try:
         return float(driver_obj.path_resolve(driver_prop))
     except Exception:
@@ -112,13 +111,54 @@ def set_driver_value(driver_obj, driver_prop, value: float):
         key = driver_prop[2:].split('"]')[0]
         driver_obj[key] = value
         return
-    # fallback best-effort
     try:
-        # path_resolve is read-mostly; when it returns a Python float, you can't set it directly.
-        # Add more explicit cases above if you need other data_paths.
         setattr(driver_obj, driver_prop, value)
     except Exception:
         pass
+
+def _remove_fcurve_keys_at_value(driven_obj, x_value: float, eps: float = 1e-4) -> int:
+    """Remove ANY TRS driver FCurve keys whose X ≈ x_value. Returns removed count."""
+    if not driven_obj or not driven_obj.animation_data:
+        return 0
+    removed = 0
+    for fcu in list(driven_obj.animation_data.drivers):
+        if fcu.data_path in {"location", "rotation_euler", "scale"} and fcu.array_index in {0,1,2}:
+            # remove matching keys (iterate backwards)
+            kps = fcu.keyframe_points
+            for i in range(len(kps) - 1, -1, -1):
+                if abs(float(kps[i].co[0]) - x_value) <= eps:
+                    try:
+                        kps.remove(kps[i])
+                        removed += 1
+                    except Exception:
+                        pass
+            if removed:
+                fcu.update()
+    return removed
+
+def _purge_stored_for_entry_at_value(props, obj_name: str, x_value: float, eps: float = 1e-4) -> int:
+    """
+    Remove stored snapshot entries for this driven object at x_value.
+    Returns how many driven-values were removed (not snapshots).
+    """
+    removed = 0
+    # iterate snapshots backwards to allow removal
+    for k_idx in range(len(props.keys) - 1, -1, -1):
+        snap = props.keys[k_idx]
+        if abs(float(snap.driver_value) - x_value) <= eps:
+            # remove driven_values for this obj only
+            for dv_idx in range(len(snap.driven_values) - 1, -1, -1):
+                dv = snap.driven_values[dv_idx]
+                if dv.name.startswith(obj_name + "|"):
+                    snap.driven_values.remove(dv_idx)
+                    removed += 1
+            # if snapshot now empty, remove it entirely
+            if len(snap.driven_values) == 0:
+                try:
+                    props.keys.remove(k_idx)
+                except Exception:
+                    pass
+    return removed
 
 # ------------------------------------------------
 # Data structures
@@ -193,7 +233,6 @@ class SDK_OT_PrevKeyEntry(bpy.types.Operator):
             self.report({'WARNING'}, f"Object not found: {entry.name}")
             return {'CANCELLED'}
 
-        # Gather driver X values
         drv_vals = get_sorted_driver_values_from_stored_keys(props, entry.name)
         if not drv_vals:
             drv_vals = get_sorted_driver_values_from_fcurves(obj)
@@ -232,7 +271,6 @@ class SDK_OT_NextKeyEntry(bpy.types.Operator):
             self.report({'WARNING'}, f"Object not found: {entry.name}")
             return {'CANCELLED'}
 
-        # Gather driver X values
         drv_vals = get_sorted_driver_values_from_stored_keys(props, entry.name)
         if not drv_vals:
             drv_vals = get_sorted_driver_values_from_fcurves(obj)
@@ -283,6 +321,53 @@ class SDK_OT_ToggleLockEntry(bpy.types.Operator):
         self.report({'INFO'}, f"{entry.name}: {state}")
         return {'FINISHED'}
 
+class SDK_OT_DeleteCurrentKey(bpy.types.Operator):
+    """Delete the key(s) for THIS driven entry at the CURRENT driver value.
+    - Removes baked F-Curve points (TRS) at X ≈ current driver value.
+    - Removes matching stored snapshot entries for this driven entry.
+    """
+    bl_idname = "sdk.delete_current_key"
+    bl_label = "Delete Current Key"
+
+    item_index: bpy.props.IntProperty()
+    epsilon: bpy.props.FloatProperty(default=1e-4, min=1e-9, max=1e-2, description="Tolerance for matching driver value")
+
+    def execute(self, context):
+        props = context.scene.sdk_props
+        driver_obj = props.driver_obj
+        driver_prop = props.driver_prop
+
+        i = self.item_index
+        if i < 0 or i >= len(props.driven_objs):
+            self.report({'WARNING'}, "Invalid driven entry")
+            return {'CANCELLED'}
+
+        if not driver_obj or not driver_prop:
+            self.report({'ERROR'}, "Missing driver setup")
+            return {'CANCELLED'}
+
+        entry = props.driven_objs[i]
+        driven_obj = bpy.data.objects.get(entry.name)
+        if not driven_obj:
+            self.report({'WARNING'}, f"Object not found: {entry.name}")
+            return {'CANCELLED'}
+
+        cur_val = get_current_driver_value(driver_obj, driver_prop)
+        eps = float(self.epsilon)
+
+        # 1) Remove baked FCurve keys for this driven entry
+        removed_fcurve = _remove_fcurve_keys_at_value(driven_obj, cur_val, eps)
+
+        # 2) Purge stored snapshot driven-values for this entry at this driver value
+        removed_stored = _purge_stored_for_entry_at_value(props, entry.name, cur_val, eps)
+
+        if removed_fcurve or removed_stored:
+            self.report({'INFO'}, f"Deleted at driver={cur_val:.6f} (FCurves: {removed_fcurve}, Stored: {removed_stored})")
+            return {'FINISHED'}
+
+        self.report({'INFO'}, "No matching key at current driver value for this entry")
+        return {'CANCELLED'}
+
 class SDK_OT_RemoveDrivenEntry(bpy.types.Operator):
     """Remove a single driven object from the list and purge any stored keys for it."""
     bl_idname = "sdk.remove_driven_entry"
@@ -331,21 +416,18 @@ class SDK_OT_ClearDriversEntry(bpy.types.Operator):
             return {'CANCELLED'}
 
         removed = 0
-        # Location X/Y/Z
         for idx in (0, 1, 2):
             try:
                 if driven_obj.driver_remove("location", idx):
                     removed += 1
             except Exception:
                 pass
-        # Rotation X/Y/Z
         for idx in (0, 1, 2):
             try:
                 if driven_obj.driver_remove("rotation_euler", idx):
                     removed += 1
             except Exception:
                 pass
-        # Scale X/Y/Z
         for idx in (0, 1, 2):
             try:
                 if driven_obj.driver_remove("scale", idx):
@@ -456,15 +538,12 @@ class SDK_OT_DoneDrivenKey(bpy.types.Operator):
             self.report({'ERROR'}, "No keys stored")
             return {'CANCELLED'}
 
-        # Collect NEW mappings from the stored snapshots (per driven property)
         new_map = {}  # { "Obj|path.axis": [(drv_x, out_y), ...] }
         for k in props.keys:
             for dv in k.driven_values:
                 new_map.setdefault(dv.name, []).append((k.driver_value, dv.value))
 
-        # Build lock lookup
         lock_state = {item.name: item.locked for item in props.driven_objs}
-
         updated_objects = set()
         EPS = 1e-6
 
@@ -477,21 +556,18 @@ class SDK_OT_DoneDrivenKey(bpy.types.Operator):
             if not obj:
                 continue
 
-            # Resolve path + index
             if "." in driven_prop:
                 data_path, axis = driven_prop.split(".")
                 index = {"x": 0, "y": 1, "z": 2}[axis]
             else:
                 data_path, index = driven_prop, 0
 
-            # Start with existing keys (if any)
             merged = {}
             fcu_existing = self.find_fcurve(obj, data_path, index)
             if fcu_existing and len(fcu_existing.keyframe_points) > 0:
                 for kp in fcu_existing.keyframe_points:
                     merged[float(kp.co[0])] = float(kp.co[1])
 
-            # Overlay new keys (replace if x nearly equal)
             for x_new, y_new in new_pairs:
                 replace_key = None
                 for x_old in list(merged.keys()):
@@ -502,13 +578,11 @@ class SDK_OT_DoneDrivenKey(bpy.types.Operator):
                     del merged[replace_key]
                 merged[x_new] = y_new
 
-            # Create/update FCurve
             fcu = self.get_or_create_fcurve(obj, data_path, index)
             drv = fcu.driver
             drv.type = 'SCRIPTED'
             drv.expression = "var"
 
-            # Reset variables
             while drv.variables:
                 drv.variables.remove(drv.variables[0])
             var = drv.variables.new()
@@ -517,11 +591,9 @@ class SDK_OT_DoneDrivenKey(bpy.types.Operator):
             tgt.id = driver_obj
             tgt.data_path = driver_prop
 
-            # Remove modifiers
             for mod in list(fcu.modifiers):
                 fcu.modifiers.remove(mod)
 
-            # Rewrite merged keys
             try:
                 fcu.keyframe_points.clear()
             except Exception:
@@ -536,7 +608,6 @@ class SDK_OT_DoneDrivenKey(bpy.types.Operator):
             fcu.update()
             updated_objects.add(obj_name)
 
-        # Auto-lock and unmute updated objects
         for item in props.driven_objs:
             if item.name in updated_objects:
                 item.locked = True
@@ -546,9 +617,7 @@ class SDK_OT_DoneDrivenKey(bpy.types.Operator):
                         if fcu.data_path in {"location", "rotation_euler", "scale"} and fcu.array_index in {0,1,2}:
                             fcu.mute = False
 
-        # Clear stored keys
         props.keys.clear()
-
         self.report({'INFO'}, "Drivers updated (merged existing keys with new keys) for unlocked entries")
         return {'FINISHED'}
 
@@ -580,28 +649,25 @@ class SDK_PT_MainPanel(bpy.types.Panel):
         col1 = split.column()
         col2 = split.column()
 
-        # Column 1 header and list
         col1.label(text="Driven")
         for idx, item in enumerate(props.driven_objs):
             icon_id = "LOCKED" if item.locked else "UNLOCKED"
             row = col1.row(align=True)
             row.prop(item, "enabled", text="")
             row.label(text=item.name)
-            # prev / next before lock
             op_prev = row.operator("sdk.prev_key_entry", text="", icon="TRIA_LEFT", emboss=False)
             op_prev.item_index = idx
             op_next = row.operator("sdk.next_key_entry", text="", icon="TRIA_RIGHT", emboss=False)
             op_next.item_index = idx
-            # lock toggle
+            op_del = row.operator("sdk.delete_current_key", text="", icon="X", emboss=False)
             op_lock = row.operator("sdk.toggle_lock_entry", text="", icon=icon_id, emboss=False)
             op_lock.item_index = idx
-            # clear and trash
+            op_del.item_index = idx
             op_clear = row.operator("sdk.clear_drivers_entry", text="", icon="CANCEL", emboss=False)
             op_clear.item_index = idx
             op_trash = row.operator("sdk.remove_driven_entry", text="", icon="TRASH", emboss=False)
             op_trash.item_index = idx
 
-        # Column 2: 9 labeled highlight buttons
         col2.label(text="Channels")
         row1 = col2.row(align=True)
         row1.prop(props, "use_tx", toggle=True)
@@ -632,9 +698,10 @@ classes = (
     SDKKeyframe,
     SDKProperties,
     SDK_OT_AddDrivenObj,
-    SDK_OT_PrevKeyEntry,   # <-- new
-    SDK_OT_NextKeyEntry,   # <-- new
+    SDK_OT_PrevKeyEntry,
+    SDK_OT_NextKeyEntry,
     SDK_OT_ToggleLockEntry,
+    SDK_OT_DeleteCurrentKey,
     SDK_OT_RemoveDrivenEntry,
     SDK_OT_ClearDriversEntry,
     SDK_OT_SetDrivenKey,
